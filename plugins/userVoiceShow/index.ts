@@ -227,7 +227,7 @@ function hydrateAllVoiceStates(clearFirst = true): void {
     for (const ch of ChannelStore.getChannels()) {
         if (typeof ch?.id !== "string") continue;
         const t = Number(ch.type);
-        if (t !== 2 && t !== 13) continue;
+        if (t !== 1 && t !== 2 && t !== 3 && t !== 13) continue;
         for (const vs of VoiceStateStore.getVoiceStatesForChannel(ch.id)) {
             const uid = String(vs?.user_id ?? vs?.id ?? "");
             if (uid && !userDisposers.has(uid)) {

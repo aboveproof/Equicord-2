@@ -2709,7 +2709,28 @@
                 return listen("after")("equicord:themes-change", () => handler());
             },
         }),
-        userSettings: Object.freeze({
+        userSettings: (() => {
+            let pendingProto = null;
+            const loadProto = () => {
+                if (equicord.userSettings.getProto() !== null) return Promise.resolve();
+                if (!pendingProto) {
+                    pendingProto = equicord.RestAPI.get({ url: "/users/@me/settings-proto/1" })
+                        .then(res => {
+                            const proto = res?.body?.settings;
+                            if (typeof proto === "string" && proto.length > 0) {
+                                host.userSettingsOp("setProto", JSON.stringify({ proto }));
+                                const event = { settings: { type: 1, proto }, partial: false };
+                                for (const entry of handlers.after.get("USER_SETTINGS_PROTO_UPDATE") ?? []) {
+                                    guard("USER_SETTINGS_PROTO_UPDATE", () => entry.handler(event));
+                                }
+                            }
+                        })
+                        .catch(() => {})
+                        .finally(() => { pendingProto = null; });
+                }
+                return pendingProto;
+            };
+            return Object.freeze({
             get(key, fallback) {
                 const res = JSON.parse(host.userSettingsOp("get", JSON.stringify({ key: String(key) })));
                 return res.value === null || res.value === undefined ? fallback : res.value;
@@ -2732,9 +2753,12 @@
                 return JSON.parse(host.userSettingsOp("definitions", "{}")).value ?? [];
             },
             getSetting(group, name) {
-                return JSON.parse(host.userSettingsOp("getSetting", JSON.stringify({ group: String(group), name: String(name) }))).value ?? undefined;
+                const value = JSON.parse(host.userSettingsOp("getSetting", JSON.stringify({ group: String(group), name: String(name) }))).value ?? undefined;
+                if (value === undefined && equicord.userSettings.getProto() === null) void loadProto();
+                return value;
             },
             async updateSetting(group, name, value) {
+                if (equicord.userSettings.getProto() === null) await loadProto();
                 const op = next => JSON.parse(host.userSettingsOp("updateSetting", JSON.stringify({ group: String(group), name: String(name), value: next ?? null })));
                 const old = equicord.userSettings.getSetting(group, name);
                 const res = op(typeof value === "function" ? value(old) : value);
@@ -2751,7 +2775,8 @@
                 const off2 = listen("after")("USER_SETTINGS_PROTO_UPDATE", data => handler(data, "USER_SETTINGS_PROTO_UPDATE"));
                 return () => { off1(); off2(); };
             },
-        }),
+            });
+        })(),
         audio: (() => {
             const AudioType = Object.freeze({ URL: "url", DATA: "data-uri", BLOB: "blob", PATH: "file-path", DISCORD: "discord", OTHER: "other" });
             const number = (value, fallback, min, max) => Number.isFinite(Number(value ?? fallback)) ? Math.max(min, Math.min(max, Number(value ?? fallback))) : fallback;

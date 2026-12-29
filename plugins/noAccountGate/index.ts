@@ -7,7 +7,4 @@ definePlugin({
     authors: [Devs.thororen],
     tags: ["Utility"],
     required: true,
-    patches: [
-        { find: "This client is only available for select users", skip: "load" },
-    ],
 });

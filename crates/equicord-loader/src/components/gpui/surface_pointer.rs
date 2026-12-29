@@ -421,6 +421,10 @@ fn surface_pointer_capture_routes_through_disabled_ancestors_in_order() {
     use super::surface_refs::CaptureRoute;
     use std::sync::Arc;
 
+    for id in 701..=704 {
+        surface_refs::update_hover(id, None);
+    }
+
     let mounted = |id, surface, suppresses_hitbox, parent| PointerTarget {
         id: ElementId::Surface(id),
         native_id: surface_classes::native_id(surface).unwrap().into(),

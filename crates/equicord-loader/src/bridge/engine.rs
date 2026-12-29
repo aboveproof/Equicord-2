@@ -31,12 +31,13 @@ const TASK_LIMIT: Duration = Duration::from_secs(2);
 // How long past a time limit the jobs still queued keep being run. Each one is
 // interrupted at its next check, so this only has to outlast a long queue.
 const FLUSH_LIMIT: Duration = TASK_LIMIT;
-const MEMORY_LIMIT: usize = 256 << 20;
+const MEMORY_LIMIT: usize = 512 << 20;
 const STACK_LIMIT: usize = 1 << 20;
 // A plugin that keeps hitting the time limit is stopped.
 const MAX_STRIKES: u32 = 3;
 const OWN_TIME: Duration = Duration::from_millis(50);
 const MAX_EXCUSED: u32 = 10;
+const DELETE_EVENTS: [&str; 3] = ["MESSAGE_DELETE", "MESSAGE_DELETE_BULK", "equicord:local-message-delete"];
 
 #[derive(Default)]
 struct Guard {
@@ -228,27 +229,43 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
     let owner = name.to_owned();
     host.set(
         "attachImage",
-        Function::new(ctx.clone(),move |id:u32,channel:String,bytes:rquickjs::TypedArray<'js,u8>|{
-            let plugin=owner.clone();
-            // SAFETY: copy the typed array before returning to JS.
-            let bytes=unsafe{bytes.as_bytes()}.filter(|b|b.len()<=25<<20).map(<[u8]>::to_vec);
-            std::thread::spawn(move ||{
-                let result=bytes.ok_or_else(||"Image exceeds 25 MiB".to_string())
-                    .and_then(|bytes|crate::plugin_api::composer::attach_image(channel.parse().unwrap_or_default(),&bytes));
-                let payload=match result {
-                    Ok(())=>json!({"file":true,"saved":true}),
-                    Err(error)=>json!({"file":true,"error":error}),
-                };
-                super::send(Task::Settled{plugin,id,json:payload.to_string()});
-            });
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |id: u32, channel: String, bytes: rquickjs::TypedArray<'js, u8>| {
+                let plugin = owner.clone();
+                // SAFETY: copy the typed array before returning to JS.
+                let bytes = unsafe { bytes.as_bytes() }
+                    .filter(|b| b.len() <= 25 << 20)
+                    .map(<[u8]>::to_vec);
+                std::thread::spawn(move || {
+                    let result = bytes
+                        .ok_or_else(|| "Image exceeds 25 MiB".to_string())
+                        .and_then(|bytes| {
+                            crate::plugin_api::composer::attach_image(channel.parse().unwrap_or_default(), &bytes)
+                        });
+                    let payload = match result {
+                        Ok(()) => json!({"file":true,"saved":true}),
+                        Err(error) => json!({"file":true,"error":error}),
+                    };
+                    super::send(Task::Settled {
+                        plugin,
+                        id,
+                        json: payload.to_string(),
+                    });
+                });
+            },
+        )?,
     )?;
     let owner = name.to_owned();
     host.set(
         "saveBytes",
         Function::new(
             ctx.clone(),
-            move |id: u32, default_name: String, bytes: rquickjs::TypedArray<'js, u8>, open_text: bool, reveal: bool| {
+            move |id: u32,
+                  default_name: String,
+                  bytes: rquickjs::TypedArray<'js, u8>,
+                  open_text: bool,
+                  reveal: bool| {
                 // SAFETY: the bytes are copied out before any JS runs again.
                 let bytes = unsafe { bytes.as_bytes() }.unwrap_or_default().to_vec();
                 host::save_bytes(&owner, id, default_name, bytes, open_text, reveal);
@@ -991,6 +1008,8 @@ impl Engine {
     fn before(&mut self, event: &str, data: String, deadline: Instant) -> Verdict {
         let mut data = data;
         let mut changed = false;
+        let mut dropped = false;
+        let deletion = DELETE_EVENTS.contains(&event);
         for index in self.listeners("before", event) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -1068,6 +1087,7 @@ impl Engine {
             });
             shared.message_replies.lock().unwrap_or_else(|e| e.into_inner()).take();
             match result {
+                Some(Verdict::Drop) if deletion => dropped = true,
                 Some(Verdict::Drop) => return Verdict::Drop,
                 Some(Verdict::Replace(next)) => {
                     data = next;
@@ -1076,7 +1096,13 @@ impl Engine {
                 Some(Verdict::Pass) | None => {}
             }
         }
-        if changed { Verdict::Replace(data) } else { Verdict::Pass }
+        if dropped {
+            Verdict::Drop
+        } else if changed {
+            Verdict::Replace(data)
+        } else {
+            Verdict::Pass
+        }
     }
 
     #[cfg(any(

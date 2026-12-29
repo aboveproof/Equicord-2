@@ -1485,18 +1485,39 @@ fn submenu_rows(act: &SubmenuAction, mut push: impl FnMut(Option<SubmenuRow>)) {
     }
 }
 
-fn find_entry_index_by_labels(entries: &[MenuEntry], needles: &[&str], last: bool) -> Option<usize> {
+// Phoenix translates the labels of its message rows but not their ids.
+const MESSAGE_ROW_LABELS: &[(&str, &str)] = &[
+    ("add-reaction", "Add Reaction"),
+    ("edit", "Edit Message"),
+    ("reply", "Reply"),
+    ("forward", "Forward"),
+    ("thread", "Create Thread"),
+    ("copy-text", "Copy Text"),
+    ("pin", "Pin Message"),
+    ("bookmark", "Bookmark Message"),
+    ("reminder", "Create Reminder"),
+    ("apps", "Apps"),
+    ("mark-unread", "Mark Unread"),
+    ("copy-link", "Copy Message Link"),
+    ("share-link", "Share Link"),
+    ("delete", "Delete Message"),
+    ("report", "Report Message"),
+    ("copy-id", "Copy Message ID"),
+];
+
+fn english_label(target: &str, entry: &MenuEntry) -> Option<String> {
+    let row = MenuChild::read(*entry);
+    MESSAGE_ROW_LABELS
+        .iter()
+        .find(|&&(id, _)| target == "message" && row.id.as_deref() == Some(id))
+        .map(|&(_, label)| label.to_owned())
+        .or(row.label)
+}
+
+fn find_entry_index_by_labels(target: &str, entries: &[MenuEntry], needles: &[&str], last: bool) -> Option<usize> {
     let mut found = None;
     for (i, entry) in entries.iter().enumerate() {
-        let ptr = entry.0.as_ptr();
-        let disc = unsafe { ptr.cast::<u64>().read_unaligned() };
-        let item_offset = match disc {
-            2 => Some(ITEM_OFFSET),
-            0 | 1 | 3 => Some(SUBMENU_ITEM_OFFSET),
-            _ => None,
-        };
-        let Some(off) = item_offset else { continue };
-        let Some(label) = (unsafe { read_shared_string(ptr.add(off + ITEM_LABEL_OFFSET)) }) else {
+        let Some(label) = english_label(target, entry) else {
             continue;
         };
         if needles.iter().any(|n| label.eq_ignore_ascii_case(n)) {
@@ -1545,7 +1566,7 @@ fn is_message_menu(ids: &[String]) -> bool {
         || (has("copy-link") && (has("add-reaction") || has("mark-unread") || has("tts") || has("copy-text")))
 }
 
-fn harvest_native_styles(entries: &[MenuEntry]) {
+fn harvest_native_styles(target: &str, entries: &[MenuEntry]) {
     let need_clock = HARVESTED_CLOCK_ICON.load(Ordering::Relaxed) == 0xffff;
     let need_danger = HARVESTED_DANGER_BYTE.load(Ordering::Relaxed) == 0;
     if !need_clock && !need_danger {
@@ -1563,7 +1584,7 @@ fn harvest_native_styles(entries: &[MenuEntry]) {
             _ => None,
         };
         let Some(off) = off else { continue };
-        let Some(label) = (unsafe { read_shared_string(ptr.add(off + ITEM_LABEL_OFFSET)) }) else {
+        let Some(label) = english_label(target, entry) else {
             continue;
         };
         if need_clock
@@ -1770,7 +1791,7 @@ fn transform_menu_slice(
         } else {
             None
         };
-        harvest_native_styles(&buf);
+        harvest_native_styles(target, &buf);
 
         if is_deleted_message {
             strip_menu_entries(&mut buf, DELETED_MESSAGE_ACTIONS, true);
@@ -1820,13 +1841,13 @@ fn transform_menu_slice(
             let after = anchor_labels(&ext.meta["after"]);
             let before = anchor_labels(&ext.meta["before"]);
             if !after.is_empty()
-                && let Some(pos) = find_entry_index_by_labels(&buf, &after, true)
+                && let Some(pos) = find_entry_index_by_labels(target, &buf, &after, true)
             {
                 buf.insert(pos + 1, entry);
                 continue;
             }
             if !before.is_empty()
-                && let Some(pos) = find_entry_index_by_labels(&buf, &before, false)
+                && let Some(pos) = find_entry_index_by_labels(target, &buf, &before, false)
             {
                 buf.insert(pos, entry);
                 continue;
@@ -4754,6 +4775,36 @@ mod tests {
         assert!(remove_global_context_menu_patch(global));
         assert!(!remove_global_context_menu_patch(global));
         assert!(!patch_menu("test-menu", &mut entries, &ctx));
+    }
+
+    #[test]
+    fn message_rows_are_found_and_removed_by_id_in_any_language() {
+        let translated = |id: &str, label: &str| {
+            let mut entry = row(id);
+            let at = ITEM_OFFSET + ITEM_LABEL_OFFSET;
+            entry.0[at] = label.len() as u8;
+            entry.0[at + 1..at + 1 + label.len()].copy_from_slice(label.as_bytes());
+            entry
+        };
+        let mut entries = vec![
+            translated("edit", "Editar mensagem"),
+            translated("reply", "Responder"),
+            separator_entry(),
+            translated("copy-link", "Copiar link"),
+            translated("delete", "Excluir mensagem"),
+            separator_entry(),
+            translated("copy-id", "Copiar ID"),
+        ];
+        assert_eq!(
+            find_entry_index_by_labels("message", &entries, &["Copy Message ID"], true),
+            Some(6)
+        );
+        assert_eq!(
+            find_entry_index_by_labels("user-context", &entries, &["Copy Message ID"], true),
+            None
+        );
+        strip_menu_entries(&mut entries, DELETED_MESSAGE_ACTIONS, true);
+        assert_eq!(ids(&entries), ["copy-link", "-", "copy-id"]);
     }
 
     #[test]

@@ -1082,6 +1082,10 @@ pub(super) fn user_settings_op(op: &str, payload: &str) -> String {
         }
         "getAll" => json!({ "value": crate::plugin_api::user_settings::get_all() }),
         "getProto" => json!({ "value": crate::plugin_api::user_settings::get_proto() }),
+        "setProto" => {
+            crate::plugin_api::user_settings::set_proto(payload["proto"].as_str().unwrap_or_default());
+            json!({ "ok": true })
+        }
         "nativeLabels" => crate::plugin_api::localization::native_labels(&payload),
         "definitions" => json!({ "value": crate::plugin_api::user_settings::definitions() }),
         "getSetting" => json!({
@@ -1475,7 +1479,14 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
         }
         "host.saveBytes" => {
             let bytes = b64_decode(str_arg(2));
-            save_bytes(owner, u32_arg(0), str_arg(1).to_owned(), bytes, bool_arg(3), bool_arg(4));
+            save_bytes(
+                owner,
+                u32_arg(0),
+                str_arg(1).to_owned(),
+                bytes,
+                bool_arg(3),
+                bool_arg(4),
+            );
             Value::Null
         }
         "host.image" => {

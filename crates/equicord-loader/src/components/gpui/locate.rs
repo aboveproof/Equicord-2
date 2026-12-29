@@ -1283,21 +1283,37 @@ pub(crate) fn basics(image: &Image) -> Result<Basics, String> {
         }
         let found = match state.argument(0) {
             Value::Offset { offset, .. } if offset >= 0 => Some(offset as usize),
-            Value::Returned(Some(getter)) => flow::walk(image, getter, getter + 0x40, |ins, st| {
-                if matches!(ins.op, Op::Return) {
-                    return ControlFlow::Break(match st.value(Reg(0)) {
-                        Value::Offset { offset, .. } if offset >= 0 => Some(offset as usize),
-                        _ => None,
-                    });
-                }
-                ControlFlow::Continue(())
-            })
-            .flatten(),
             _ => None,
         };
         ControlFlow::Break(found)
     })
     .flatten()
+    .or_else(|| {
+        // Newer builds pass `&mut Div` to the push helper, which indexes `Div.children`
+        // (SmallVec: data/ptr at +0, len at +8, capacity at +32) directly off arg0.
+        let mut offsets = std::collections::BTreeSet::new();
+        flow::walk::<()>(image, *push, *push + 0x90, |insn, state| {
+            match insn.op {
+                Op::Add { src, imm, .. } if imm > 0 && state.value(src) == Value::Argument(0) => {
+                    offsets.insert(imm as usize);
+                }
+                Op::Load { mem, .. } | Op::Store { mem, .. } => {
+                    if let Some(base) = mem.base
+                        && state.value(base) == Value::Argument(0)
+                        && mem.offset > 0
+                    {
+                        offsets.insert(mem.offset as usize);
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        });
+        offsets
+            .iter()
+            .copied()
+            .find(|&off| offsets.contains(&(off + 8)) && offsets.contains(&(off + 32)))
+    })
     .ok_or("Div child storage field missing")?;
     let mut texts: Vec<usize> = super::modal::callers(image, *push)
         .into_iter()
@@ -1310,25 +1326,30 @@ pub(crate) fn basics(image: &Image) -> Result<Basics, String> {
         let Ok(calls) = direct_calls(image, function, 0xd0, true) else {
             return false;
         };
-        let [convert, sibling, ..] = calls.as_slice() else {
-            return false;
+        let has_sso_compares = |entry: usize| {
+            let target = match ops::code(image, entry, entry + 16).first() {
+                Some(insn) if let Op::Jump(Target::Direct(real)) = insn.op => real,
+                _ => entry,
+            };
+            let compares: Vec<i64> = ops::code(image, target, target + 0xe0)
+                .into_iter()
+                .take_while(|insn| !matches!(insn.op, Op::Return | Op::Jump(Target::Direct(_))))
+                .filter_map(|insn| match insn.flags {
+                    Flags::Compared(Compared {
+                        rhs: Operand::Imm(imm),
+                        and: false,
+                        ..
+                    }) => Some(imm),
+                    _ => None,
+                })
+                .collect();
+            compares.contains(&0xff) && compares.contains(&0x19)
         };
-        if sibling != push || convert == into_any {
-            return false;
+        match calls.as_slice() {
+            [convert, sibling, ..] if sibling == push && convert != into_any => has_sso_compares(*convert),
+            _ if calls.contains(push) => has_sso_compares(function),
+            _ => false,
         }
-        let compares: Vec<i64> = ops::code(image, *convert, *convert + 0xe0)
-            .into_iter()
-            .take_while(|insn| !matches!(insn.op, Op::Return | Op::Jump(Target::Direct(_))))
-            .filter_map(|insn| match insn.flags {
-                Flags::Compared(Compared {
-                    rhs: Operand::Imm(imm),
-                    and: false,
-                    ..
-                }) => Some(imm),
-                _ => None,
-            })
-            .collect();
-        compares.contains(&0xff) && compares.contains(&0x19)
     });
     let [div_child_text] = texts[..] else {
         return Err(format!(

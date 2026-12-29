@@ -3451,7 +3451,7 @@ extern "C" fn record_gdm_menu_id(channel_id: u64) {
 extern "C" fn record_user_menu_ids(user_id: u64, a1: usize, a2: usize, opts_ptr: *const u64) {
     extensions::record_profile_user(user_id);
     // Record channel BEFORE guild so uncached channels don't wipe `LAST_GUILD_ID` back to 0.
-    if !opts_ptr.is_null() && (opts_ptr as usize) > 0x10000 {
+    if crate::utils::sys::is_plausible_ptr(opts_ptr as usize) {
         // SAFETY: `opts_ptr` is `&UserContextMenuOptions`; Phoenix cascades `Option<ChannelId>`
         // `(tag, id)` pairs at `+0x00, +0x20, +0x10, +0x40` (skipping `+0x30`).
         for idx in [0usize, 4, 2, 8] {
@@ -4340,15 +4340,17 @@ extern "C-unwind" fn eq_menu_extend(dst: Rows, src: Rows, from: usize) {
             // SAFETY: both callers pass a fresh `vec::IntoIter`: buffer, next row, capacity, end.
             unsafe {
                 let iter = src.cast::<[usize; 4]>();
-                let [buffer, _, cap, end] = *iter;
-                let mut rows = RawVecMenuEntry {
-                    cap,
-                    ptr: buffer as *mut u8,
-                    len: (end - buffer) / stride,
-                };
-                eq_transform_menu_extend(dst, &mut rows);
-                let buffer = rows.ptr as usize;
-                *iter = [buffer, buffer, rows.cap, buffer + rows.len * stride];
+                let [buffer, next, cap, end] = *iter;
+                if stride != 0 && buffer != 0 && next == buffer && end >= buffer {
+                    let mut rows = RawVecMenuEntry {
+                        cap,
+                        ptr: buffer as *mut u8,
+                        len: (end - buffer) / stride,
+                    };
+                    eq_transform_menu_extend(dst, &mut rows);
+                    let buffer = rows.ptr as usize;
+                    *iter = [buffer, buffer, rows.cap, buffer + rows.len * stride];
+                }
             }
         } else {
             eq_transform_menu_extend(dst, src);

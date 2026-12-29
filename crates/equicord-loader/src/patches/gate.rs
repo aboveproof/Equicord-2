@@ -63,7 +63,12 @@ fn access(image: &Image) -> Result<usize, String> {
                     _ => site + 4,
                 };
                 let mut register = 0;
+                let mut steps = 0usize;
                 loop {
+                    if steps >= 32 {
+                        break false;
+                    }
+                    steps += 1;
                     match word(at) {
                         Ins::And { rd, rn, imm: 0xff } if rn == register => register = rd,
                         Ins::Add {
@@ -80,10 +85,11 @@ fn access(image: &Image) -> Result<usize, String> {
                     at += 4;
                 }
             } else {
-                image.read(site, 20).is_some_and(|code| {
+                image.read(site, 24).is_some_and(|code| {
                     let mut after = Decoder::with_ip(64, code, site as u64, DecoderOptions::NONE)
                         .into_iter()
-                        .skip(1);
+                        .skip(1)
+                        .skip_while(|ins| ins.mnemonic() == Mnemonic::Nop);
                     after.next().is_some_and(|ins| {
                         ins.mnemonic() == Mnemonic::Cmp
                             && ins.op0_register() == Register::AL

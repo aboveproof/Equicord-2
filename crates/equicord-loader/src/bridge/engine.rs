@@ -1153,10 +1153,11 @@ impl Engine {
             if !loaded.running || Some(loaded.plugin.name) == excluded_owner || !owners.contains(loaded.plugin.name) {
                 continue;
             }
-            if deadline.is_some_and(|at| Instant::now() >= at) {
+            let limit = deadline.map_or(TASK_LIMIT, |at| at.saturating_duration_since(Instant::now()));
+            if limit.is_zero() {
                 break;
             }
-            self.call(index, TASK_LIMIT, |_, bridge| {
+            self.call(index, limit, |_, bridge| {
                 bridge.get::<_, Function>("refreshSurface")?.call::<_, ()>((surface,))
             });
         }
@@ -1395,7 +1396,8 @@ impl Engine {
                 deadline,
                 reply,
             } => {
-                if Instant::now() > deadline {
+                let limit = deadline.saturating_duration_since(Instant::now());
+                if limit.is_zero() {
                     let _ = reply.try_send(None);
                     return;
                 }
@@ -1407,7 +1409,7 @@ impl Engine {
                         if !self.ensure_live(index) {
                             return None;
                         }
-                        self.call(index, TASK_LIMIT, |_, bridge| {
+                        self.call(index, limit, |_, bridge| {
                             let value: JsValue = match &check {
                                 Some((key, value)) => bridge
                                     .get::<_, Function>("checkSetting")?
@@ -1426,7 +1428,8 @@ impl Engine {
                 deadline,
                 reply,
             } => {
-                if Instant::now() > deadline {
+                let limit = deadline.saturating_duration_since(Instant::now());
+                if limit.is_zero() {
                     let _ = reply.try_send(None);
                     return;
                 }
@@ -1438,7 +1441,7 @@ impl Engine {
                         if !self.ensure_live(index) {
                             return None;
                         }
-                        self.call(index, TASK_LIMIT, |_, bridge| {
+                        self.call(index, limit, |_, bridge| {
                             let value: JsValue = bridge.get::<_, Function>("renderUi")?.call((key.as_str(),))?;
                             Ok(value.as_string().and_then(|s| s.to_string().ok()))
                         })

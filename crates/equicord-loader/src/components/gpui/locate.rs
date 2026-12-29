@@ -1134,17 +1134,34 @@ pub fn install(image: &Image) -> Result<(), String> {
 
 pub(crate) fn settings_row_calls(image: &Image) -> Result<(usize, Vec<usize>), String> {
     let token = anchor(image, b"External token")?;
-    let divs: Vec<usize> = image
-        .locations_in_file(b"settings/user/phoenix.rs")
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .collect();
-    let row = direct_calls(image, token, 0x100, false)?
-        .into_iter()
+    let divs: Vec<usize> = [
+        &b"settings/user/phoenix.rs"[..],
+        b"settings/src/pages/phoenix.rs",
+        b"settings/src/nav/settings/user/host/phoenix.rs",
+    ]
+    .into_iter()
+    .flat_map(|file| image.locations_in_file(file))
+    .flat_map(|at| image.lea_refs(at))
+    .collect();
+    let callees = direct_calls(image, token, 0x100, false)?;
+    let row = callees
+        .iter()
+        .copied()
         .find(|&call| {
             image
                 .function_bounds(call)
                 .is_some_and(|(start, end)| divs.iter().any(|site| (start..end).contains(site)))
+        })
+        .or_else(|| {
+            // Newer builds extract the settings row builder into its own module.
+            let mut rich: Vec<usize> = callees
+                .iter()
+                .copied()
+                .filter(|&call| direct_calls(image, call, 0x300, true).is_ok_and(|inner| inner.len() >= 12))
+                .collect();
+            rich.sort_unstable();
+            rich.dedup();
+            (rich.len() == 1).then(|| rich[0])
         })
         .ok_or("External token row builders missing")?;
     Ok((row, direct_calls(image, row, 0x300, true)?))
@@ -1153,21 +1170,17 @@ pub(crate) fn settings_row_calls(image: &Image) -> Result<(usize, Vec<usize>), S
 pub(crate) fn basics(image: &Image) -> Result<Basics, String> {
     let sign_in = anchor(image, b"phoenix-updates-sign-in")?;
     let (row, calls) = settings_row_calls(image)?;
-    let [
-        div_new,
-        _,
-        pad_axes,
-        div_flex,
-        _,
-        _,
-        _,
-        _,
-        text_block,
-        ..,
-        div_child_button,
-        div_child,
-    ] = calls.as_slice()
-    else {
+    let px = (1..calls.len())
+        .find(|&i| direct_calls(image, calls[i], 0x60, true).is_ok_and(|sub| sub.is_empty()))
+        .ok_or("Settings row builders missing")?;
+    let (Some(div_new), Some(pad_axes), Some(div_flex), Some(text_block), Some(div_child_button), Some(div_child)) = (
+        calls.first(),
+        calls.get(px + 1),
+        calls.get(px + 2),
+        calls.get(px + 7),
+        calls.len().checked_sub(2).and_then(|i| calls.get(i)),
+        calls.last(),
+    ) else {
         return Err("Settings row builders missing".to_owned());
     };
     let style_mut = *direct_calls(image, *pad_axes, 0x60, true)?
@@ -1203,20 +1216,31 @@ pub(crate) fn basics(image: &Image) -> Result<Basics, String> {
             });
             addresses.into_iter().rev().find_map(|(site, at)| {
                 match direct_calls(image, site, party - site, false).ok()?.as_slice() {
-                    [new, flex, flex_col, ..] if new == div_new => Some((at, (flex == div_flex).then_some(*flex_col))),
+                    [new, flex, flex_col, ..] if new == div_new && flex == div_flex => Some((at, Some(*flex_col))),
+                    [new, _, flex, flex_col, ..] if new == div_new && flex == div_flex => Some((at, Some(*flex_col))),
+                    [new, flex, ..] if new == div_new => Some((at, (flex == div_flex).then_some(0).filter(|_| false))),
                     _ => None,
                 }
             })
         })
         .or_else(|| {
+            let track_target = if px > 1 { calls.get(1).copied() } else { None };
             flow::walk(image, row, row + 0x300, |insn, state| {
-                if callee(image, insn) == Some(*div_new)
+                let target = callee(image, insn);
+                if (target == Some(*div_new) || (track_target.is_some() && target == track_target))
                     && let Value::Address(location) = state.value(formed)
                 {
                     return ControlFlow::Break((location, None));
                 }
                 ControlFlow::Continue(())
             })
+        })
+        .or_else(|| {
+            [&b"settings/src/pages/phoenix.rs"[..], b"settings/user/phoenix.rs"]
+                .into_iter()
+                .flat_map(|file| image.locations_in_file(file))
+                .next()
+                .map(|location| (location, None))
         })
         .ok_or("Div source location missing")?;
     let flex_col = if let Some(column) = flex_col {
@@ -1257,10 +1281,21 @@ pub(crate) fn basics(image: &Image) -> Result<Basics, String> {
         if callee(image, insn) != Some(*push) {
             return ControlFlow::Continue(());
         }
-        ControlFlow::Break(match state.argument(0) {
+        let found = match state.argument(0) {
             Value::Offset { offset, .. } if offset >= 0 => Some(offset as usize),
+            Value::Returned(Some(getter)) => flow::walk(image, getter, getter + 0x40, |ins, st| {
+                if matches!(ins.op, Op::Return) {
+                    return ControlFlow::Break(match st.value(Reg(0)) {
+                        Value::Offset { offset, .. } if offset >= 0 => Some(offset as usize),
+                        _ => None,
+                    });
+                }
+                ControlFlow::Continue(())
+            })
+            .flatten(),
             _ => None,
-        })
+        };
+        ControlFlow::Break(found)
     })
     .flatten()
     .ok_or("Div child storage field missing")?;

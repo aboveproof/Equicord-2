@@ -367,9 +367,12 @@ extern "C-unwind" fn send_detour(handle: *const [usize; 4], command: *mut [usize
     let original: SendCommand = unsafe { std::mem::transmute(OUT_SEND_TRAMP.load(Ordering::Acquire)) };
     // SAFETY: the handle starts with the channel's `Arc`, whose strong count comes first.
     let channel = unsafe { (*handle)[0] };
-    if CHANNEL.swap(channel, Ordering::AcqRel) != channel {
-        // SAFETY: the extra reference is never released, so `send_queued` can't outlive the channel.
+    if channel != 0 && CHANNEL.load(Ordering::Acquire) != channel {
+        // SAFETY: bump the strong count before publishing so `send_queued` cannot outlive the channel.
         unsafe { (*(channel as *const AtomicUsize)).fetch_add(1, Ordering::Relaxed) };
+        if CHANNEL.swap(channel, Ordering::AcqRel) == channel {
+            unsafe { (*(channel as *const AtomicUsize)).fetch_sub(1, Ordering::Release) };
+        }
     }
     original(handle, command)
 }
@@ -1078,12 +1081,22 @@ fn locate_alloc_in_encode_wire(image: &Image, (start, end): (usize, usize)) -> R
 
 fn locate_outbound(image: &Image, fh_start: usize) -> Result<Outbound, String> {
     // 1. "<token>" -> log_outbound_frame -> unique caller encode_outbound_message.
-    let mut loggers: Vec<(usize, usize)> = image
-        .find(b"<token>")
-        .into_iter()
+    let token_addrs = image.find(b"<token>");
+    let mut loggers: Vec<(usize, usize)> = token_addrs
+        .iter()
+        .copied()
         .flat_map(|at| image.lea_refs(at))
         .filter_map(|lea| image.function_bounds(lea))
         .collect();
+    if loggers.is_empty() {
+        loggers = token_addrs
+            .iter()
+            .copied()
+            .flat_map(|at| image.pointer_refs(at))
+            .flat_map(|ptr| (0..=0x80usize).step_by(8).flat_map(move |d| image.lea_refs(ptr - d)))
+            .filter_map(|lea| image.function_bounds(lea))
+            .collect();
+    }
     loggers.sort_unstable();
     loggers.dedup();
     let [(log_start, log_end)] = loggers[..] else {

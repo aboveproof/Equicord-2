@@ -250,16 +250,19 @@ fn defer_send(channel: u64, nonce: u64, content: &str) -> bool {
 
 impl SendState {
     fn apply(&self, payload: &mut Value) -> ControlFlow<(), bool> {
-        let Self::Done { content, flags } = self else {
-            return ControlFlow::Break(());
-        };
-        if let Some(text) = content {
-            payload["content"] = json!(text);
+        match self {
+            Self::Cancelled => ControlFlow::Break(()),
+            Self::Pending | Self::Running => ControlFlow::Continue(false),
+            Self::Done { content, flags } => {
+                if let Some(text) = content {
+                    payload["content"] = json!(text);
+                }
+                if let Some(bits) = flags {
+                    payload["flags"] = json!(bits);
+                }
+                ControlFlow::Continue(content.is_some() || flags.is_some())
+            }
         }
-        if let Some(bits) = flags {
-            payload["flags"] = json!(bits);
-        }
-        ControlFlow::Continue(content.is_some() || flags.is_some())
     }
 }
 
